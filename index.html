@@ -789,6 +789,11 @@ tr:hover td{background:#fafaf8}
       <div class="mc-title">Generar RITE</div>
       <div class="mc-desc">Informe por alumno → PDF</div>
     </button>
+    <button class="menu-card" onclick="go('s-calificador','')">
+      <div class="mc-icon">📘</div>
+      <div class="mc-title">Calificador</div>
+      <div class="mc-desc">Registro de notas · PDF A4</div>
+    </button>
     <button class="menu-card" onclick="go('s-informe-curso','')">
       <div class="mc-icon">📊</div>
       <div class="mc-title">Informe por curso</div>
@@ -872,6 +877,27 @@ tr:hover td{background:#fafaf8}
 
 <!-- ÁREA DE IMPRESIÓN -->
 <div id="rite-print-area"></div>
+
+<!-- ============ CALIFICADOR (Registro de calificaciones, PDF A4) ============ -->
+<div class="screen" id="s-calificador">
+  <div class="nav no-print">
+    <button class="back-btn" onclick="go('s-menu-prec','')">←</button>
+    <div class="nav-info"><div class="nt">Calificador</div><div class="ns">Registro de calificaciones · PDF A4 con carátula</div></div>
+  </div>
+  <div class="info-box" id="calif-vacio" style="display:none"><span>ℹ Tu usuario no tiene cursos habilitados para el calificador todavía.</span></div>
+  <div id="calif-main">
+    <div class="card no-print">
+      <div class="field-row">
+        <div class="field"><label>Curso</label><select id="calif-curso-sel" onchange="cargarCalificador()"></select></div>
+        <div class="field"><label>Alumno/a</label><select id="calif-alumno-sel"></select></div>
+      </div>
+      <div class="field" style="max-width:200px"><label>Folios útiles (carátula)</label><input type="number" id="calif-folios" min="1" max="999"></div>
+      <div id="calif-resumen"></div>
+      <div class="info-box" style="margin-top:10px"><span>ℹ Cada folio lleva dos alumnos/as, en orden alfabético, con las materias del 1° cuatrimestre primero y las del 2° después. La calificación final es la nota del cuatrimestre si es 7 o más; si no, la primera recuperación aprobada. El promedio se completa solo cuando todas las materias cargadas ya tienen calificación final.</span></div>
+      <button class="btn btn-primary" id="calif-btn" onclick="generarCalificadorPDF()">📘 Descargar calificador (PDF)</button>
+    </div>
+  </div>
+</div>
 
 <!-- ============ PENDIENTES ============ -->
 <div class="screen" id="s-pendientes">
@@ -1550,6 +1576,7 @@ function go(screenId, arg){
     's-calendario-doc':setupCalendarioDoc,
     's-menu-prec':setupMenuPrec,
     's-rite-gen':setupRiteGen,
+    's-calificador':setupCalificador,
     's-informe-curso':setupInformeCurso,
     's-informe-publico':setupInformePublico,
     's-ver-notas':setupVerNotas,
@@ -3313,6 +3340,350 @@ function imprimirRite(){
   // Restauramos el título original para no dejar pegado el nombre del alumno en la pestaña
   setTimeout(()=>{ document.title=tituloOriginal; }, 1000);
 }
+
+// =====================================================================
+// CALIFICADOR — Registro de calificaciones (Form. A-52-E.S.) en PDF A4
+// =====================================================================
+// Registro de Calificaciones (Form. A-52-E.S.) — PDF A4 con carátula.
+// Cada folio lleva dos alumnos/as: uno en la mitad de arriba (con el N° de folio) y otro en la de abajo. Las funciones califXxx no tocan el DOM.
+
+// Cursos habilitados por ahora (anexo Canadá). Para sumar otro curso, agregá su id acá.
+const CALIF_CURSOS = ['C016','C017','C018','C019','C020'];
+const CALIF_TURNO  = 'Noche';
+const CALIF_APRUEBA = 7;           // nota mínima de aprobación (la misma que usa el resto de la app)
+
+// Los PDF estándar solo entienden Latin-1: lo que no entra se pasa a letra sin tilde.
+function califTxt(s){
+  return String(s==null?'':s).replace(/[^\x00-\xFF]/g,ch=>{
+    const b=ch.normalize('NFD').replace(/[̀-ͯ]/g,'');
+    return b&&/^[\x00-\xFF]+$/.test(b)?b:'?';
+  });
+}
+function califNota(n){
+  if(n===null||n===undefined||n==='') return '';
+  const x=parseFloat(n);
+  if(isNaN(x)) return '';
+  return Number.isInteger(x)?String(x):x.toFixed(2).replace('.',',');
+}
+function califPalabras(n){
+  const U=['cero','uno','dos','tres','cuatro','cinco','seis','siete','ocho','nueve','diez','once','doce','trece','catorce','quince','dieciséis','diecisiete','dieciocho','diecinueve','veinte','veintiuno','veintidós','veintitrés','veinticuatro','veinticinco','veintiséis','veintisiete','veintiocho','veintinueve'];
+  const D=['','','','treinta','cuarenta','cincuenta','sesenta','setenta','ochenta','noventa'];
+  n=Math.max(0,Math.floor(Number(n)||0));
+  if(n<30) return U[n];
+  if(n<100){ const d=Math.floor(n/10), u=n%10; return D[d]+(u?' y '+U[u]:''); }
+  if(n===100) return 'cien';
+  return String(n);
+}
+
+// ---------- Datos ----------
+// materias: [{materia,cuatri}] ordenadas: primero todo el 1° cuatrimestre y después el 2°.
+// Dentro de cada cuatrimestre se respeta el orden del diseño curricular (catálogo de Materias).
+function califMaterias(sd, anio, catalogo){
+  const mapa={};
+  [].concat(sd.tray||[],sd.cierres||[],sd.contenidos||[]).forEach(r=>{
+    const materia=String(r.materia||'').trim();
+    const cuatri=parseInt(r.cuatrimestre);
+    if(!materia||!(cuatri===1||cuatri===2)) return;
+    mapa[materia+'__'+cuatri]={materia,cuatri};
+  });
+  const orden={};
+  (catalogo||[]).forEach((m,i)=>{
+    const q=parseInt(m.cuatrimestre);
+    const k=parseInt(m.anio)+'|'+q+'|'+String(m.nombre||'').trim();
+    if(!(k in orden)) orden[k]=i;
+  });
+  const pos=m=>{ const k=anio+'|'+m.cuatri+'|'+m.materia; return k in orden?orden[k]:99999; };
+  return Object.values(mapa).sort((a,b)=>
+    a.cuatri-b.cuatri || pos(a)-pos(b) || a.materia.localeCompare(b.materia,'es'));
+}
+
+// Notas de un alumno para cada materia. Calificación final = nota del cuatrimestre si es
+// >= 7; si no, la primera recuperación aprobada (agosto, diciembre, febrero). Si no hay, queda vacía.
+function califNotas(sd, materias){
+  const num=v=>{ if(v===''||v===null||v===undefined) return null; const x=parseFloat(v); return isNaN(x)?null:x; };
+  const ult={}; // clave -> fila más reciente
+  const guardar=(k,r)=>{ if(!ult[k]||String(r.ts||'')>=String(ult[k].ts||'')) ult[k]=r; };
+  (sd.cierres||[]).forEach(r=>guardar('C|'+String(r.alumno_id).trim()+'|'+String(r.materia||'').trim()+'|'+parseInt(r.cuatrimestre),r));
+  (sd.recups||[]).forEach(r=>guardar('R|'+String(r.alumno_id).trim()+'|'+String(r.materia||'').trim()+'|'+parseInt(r.cuatrimestre)+'|'+String(r.turno||'').trim(),r));
+  return function(aid){
+    aid=String(aid).trim();
+    return materias.map(m=>{
+      const c=ult['C|'+aid+'|'+m.materia+'|'+m.cuatri];
+      const cierre=c?num(c.nota):null;
+      const rec=t=>{ const r=ult['R|'+aid+'|'+m.materia+'|'+m.cuatri+'|'+t]; return r?num(r.nota):null; };
+      const ag=m.cuatri===1?rec('agosto'):null, di=rec('diciembre'), fe=rec('febrero');
+      let fin=null;
+      if(cierre!==null&&cierre>=CALIF_APRUEBA) fin=cierre;
+      else fin=[ag,di,fe].find(x=>x!==null&&x>=CALIF_APRUEBA);
+      if(fin===undefined) fin=null;
+      return {cierre,ag,di,fe,fin};
+    });
+  };
+}
+
+// ---------- Dibujo ----------
+const CALIF_COLS=[8,66,11,11,11,11,15,16,41];        // N°, Materia, 1°C, 2°C, Agos, Dic, Feb-Mzo, Final, Observaciones
+const CALIF_EQ  =[74,16,8,8,12,16,8,8,12,28];        // Equivalencias (suma 190)
+const CALIF_FILAS=20;
+
+function califAjustar(doc,txt,ancho,tam,min){
+  doc.setFontSize(tam);
+  while(tam>min&&doc.getTextWidth(txt)>ancho){ tam-=0.25; doc.setFontSize(tam); }
+  return tam;
+}
+function califCelda(doc,x,y,w,h,txt,o){
+  o=o||{};
+  if(o.borde!==false) doc.rect(x,y,w,h);
+  if(txt===''||txt==null) return;
+  doc.setFont('helvetica',o.bold?'bold':'normal');
+  const lineas=Array.isArray(txt)?txt:[txt];
+  const tam=o.tam||7.5;
+  lineas.forEach(l=>califAjustar(doc,l,w-1.6,tam,5.5));
+  const alto=lineas.length*(tam*0.3528*1.15);
+  const y0=y+(h-alto)/2+tam*0.3528*0.82;
+  lineas.forEach((l,i)=>{
+    califAjustar(doc,l,w-1.6,tam,5.5);
+    const yy=y0+i*(tam*0.3528*1.15);
+    if(o.izq) doc.text(l,x+1.2,yy);
+    else doc.text(l,x+w/2,yy,{align:'center'});
+  });
+}
+
+function califCaratula(doc,o){
+  doc.setLineWidth(0.5); doc.setDrawColor(0);
+  doc.rect(15,15,180,250);
+  doc.setFont('helvetica','normal'); doc.setFontSize(8);
+  doc.text('Form. A-52-E.S.',190,21,{align:'right'});
+  doc.setFont('helvetica','bold'); doc.setFontSize(18);
+  doc.text('REGISTRO',105,62,{align:'center'});
+  doc.text('DE',105,86,{align:'center'});
+  doc.text('CALIFICACIONES',105,110,{align:'center'});
+  doc.setLineWidth(0.5);
+  doc.rect(30,138,150,84);
+  doc.setFont('helvetica','normal'); doc.setFontSize(13);
+  doc.text('Año: '+o.anio,42,152);
+  doc.text('División: '+califTxt(o.division),82,152);
+  doc.text('Turno: '+califTxt(o.turno),132,152);
+  doc.setFontSize(10);
+  doc.text('EL PRESENTE REGISTRO CONSTA DE ( '+o.folios+' )',105,164,{align:'center'});
+  doc.setFont('helvetica','italic'); doc.setFontSize(10);
+  doc.text(califPalabras(o.folios),78,174,{align:'center'});
+  doc.setLineDashPattern([0.4,1],0); doc.setLineWidth(0.3);
+  doc.line(42,175.5,114,175.5);
+  doc.setLineDashPattern([],0);
+  doc.setFont('helvetica','normal'); doc.setFontSize(10);
+  doc.text('FOLIOS ÚTILES',122,174);
+  doc.setFontSize(11);
+  doc.text('AÑO : '+o.ciclo,105,190,{align:'center'});
+  doc.setLineWidth(0.3);
+  doc.line(70,210,140,210);
+  doc.setFontSize(8);
+  doc.text('Firma y Sello del Directivo',105,214.5,{align:'center'});
+}
+
+// Dibuja un bloque (calificador o boletín) de un alumno con su esquina superior izquierda en (x0,y0).
+function califBloque(doc,o,al,x0,y0,folio){
+  const vacio=!al; if(vacio) al={nombre:'',dni:'',notas:[]};
+  const W=190, n=o.materias.length, filas=Math.max(CALIF_FILAS,n);
+  const rowH=Math.min(4.8,(CALIF_FILAS*4.8)/filas);
+  doc.setLineWidth(0.2); doc.setDrawColor(0); doc.setTextColor(0);
+  // Encabezado
+  doc.setFont('helvetica','normal'); doc.setFontSize(8);
+  doc.text('FOLIO:',x0,y0+3.6);
+  if(folio){ doc.rect(x0+11,y0+0.2,14,4.6); doc.setFont('helvetica','bold'); doc.text(String(folio),x0+18,y0+3.6,{align:'center'}); }
+  doc.setFont('helvetica','normal');
+  doc.text('Alumno:',x0+32,y0+3.6);
+  doc.setFont('helvetica','bold');
+  const nom=califTxt(al.nombre);
+  califAjustar(doc,nom,92,9,6.5);
+  doc.text(nom,x0+45,y0+3.6);
+  doc.setFont('helvetica','normal'); doc.setFontSize(8);
+  doc.text('DNI:',x0+150,y0+3.6);
+  doc.setFont('helvetica','bold'); doc.text(califTxt(al.dni||''),x0+158,y0+3.6);
+  doc.setFont('helvetica','normal');
+  doc.text(o.anio+'° Año',x0,y0+9);
+  doc.setFont('helvetica','bold'); doc.text('C.E.N.S.',x0+14,y0+9);
+  doc.setFont('helvetica','normal');
+  doc.text('Div: '+califTxt(o.division),x0+32,y0+9);
+  doc.text('Matrícula N° _ _ _ _ _ _ _ _',x0+60,y0+9);
+  doc.text('L°',x0+140,y0+9); doc.text('F°',x0+165,y0+9);
+
+  // Cabecera de la tabla
+  const ty=y0+11.5, hA=4.2, hB=4.8, hH=hA+hB;
+  const cx=[x0]; CALIF_COLS.forEach(w=>cx.push(cx[cx.length-1]+w));
+  const c=CALIF_COLS;
+  const hdr=(x,y,w,h,t,op)=>{ doc.setFillColor(235,235,235); doc.rect(x,y,w,h,'FD'); califCelda(doc,x,y,w,h,t,Object.assign({tam:7,borde:false},op||{})); };
+  hdr(cx[0],ty,c[0],hH,'N°',{bold:true});
+  hdr(cx[1],ty,c[1],hH,'Materias   Resol. N°',{bold:true});
+  hdr(cx[2],ty,c[2]+c[3],hA,'CUATRIMESTRES',{bold:true,tam:6.5});
+  hdr(cx[2],ty+hA,c[2],hB,'1° C',{bold:true});
+  hdr(cx[3],ty+hA,c[3],hB,'2° C',{bold:true});
+  hdr(cx[4],ty,c[4]+c[5]+c[6],hA,'Promedio',{bold:true,tam:6.5});
+  hdr(cx[4],ty+hA,c[4],hB,'Agos',{bold:true});
+  hdr(cx[5],ty+hA,c[5],hB,'Dic.',{bold:true});
+  hdr(cx[6],ty+hA,c[6],hB,'Feb - Mzo',{bold:true});
+  hdr(cx[7],ty,c[7],hH,['Calific.','Final'],{bold:true});
+  hdr(cx[8],ty,c[8],hH,'Observaciones',{bold:true});
+
+  // Filas
+  let y=ty+hH;
+  for(let i=0;i<filas;i++){
+    const m=o.materias[i], nt=al.notas[i];
+    califCelda(doc,cx[0],y,c[0],rowH,String(i+1),{tam:7});
+    califCelda(doc,cx[1],y,c[1],rowH,m?califTxt(m.materia):'',{izq:true,tam:7.5});
+    for(let k=2;k<9;k++) doc.rect(cx[k],y,c[k],rowH);
+    if(m&&nt){
+      const t=(v)=>califNota(v);
+      if(m.cuatri===1) califCelda(doc,cx[2],y,c[2],rowH,t(nt.cierre),{borde:false,tam:8});
+      else             califCelda(doc,cx[3],y,c[3],rowH,t(nt.cierre),{borde:false,tam:8});
+      califCelda(doc,cx[4],y,c[4],rowH,t(nt.ag),{borde:false,tam:8});
+      califCelda(doc,cx[5],y,c[5],rowH,t(nt.di),{borde:false,tam:8});
+      califCelda(doc,cx[6],y,c[6],rowH,t(nt.fe),{borde:false,tam:8});
+      califCelda(doc,cx[7],y,c[7],rowH,t(nt.fin),{borde:false,tam:8.5,bold:true});
+    }
+    y+=rowH;
+  }
+  // Promedio: solo si todas las materias cargadas ya tienen calificación final
+  doc.setFont('helvetica','bold'); doc.setFontSize(7);
+  califCelda(doc,cx[7],y,c[7],hB,'PROMEDIO:',{tam:7,bold:true});
+  doc.rect(cx[8],y,c[8],hB);
+  const finales=(al.notas||[]).map(x=>x.fin);
+  if(!vacio&&n>0&&finales.every(f=>f!==null&&f!==undefined)){
+    const p=finales.reduce((a,b)=>a+b,0)/finales.length;
+    califCelda(doc,cx[8],y,c[8],hB,(Math.round(p*100)/100).toFixed(2).replace('.',','),{borde:false,tam:8,bold:true,izq:true});
+  }
+  y+=hB;
+  // Equivalencias
+  const ex=[x0]; CALIF_EQ.forEach(w=>ex.push(ex[ex.length-1]+w));
+  const eqH=['EQUIVALENCIAS','Fecha','L°','F°','Calific.','Fecha','L°','F°','Calific.','Fecha'];
+  eqH.forEach((t,i)=>{ doc.setFillColor(235,235,235); doc.rect(ex[i],y,CALIF_EQ[i],hB,'FD'); califCelda(doc,ex[i],y,CALIF_EQ[i],hB,t,{borde:false,tam:7,bold:i===0}); });
+  y+=hB;
+  for(let r=0;r<2;r++){ CALIF_EQ.forEach((w,i)=>doc.rect(ex[i],y,w,4.6)); y+=4.6; }
+  return y-y0;
+}
+
+// o = {anio, division, turno, ciclo, cursoNombre, folios, materias, alumnos:[{nombre,dni,folio,notas}]}
+function califGenerarPDF(jsPDFCtor,o){
+  const doc=new jsPDFCtor({unit:'mm',format:'a4',orientation:'portrait',compress:true});
+  doc.setProperties({title:'Calificador '+o.cursoNombre+' '+o.ciclo,subject:'Registro de calificaciones (Form. A-52-E.S.)'});
+  califCaratula(doc,o);
+  const alto=135.3;                       // alto de un bloque
+  const gap=297-2*9-2*alto;               // espacio entre calificador y boletín
+  // Cada folio (página) lleva dos alumnos: el primero arriba, con el N° de folio, y el segundo abajo.
+  // Los alumnos que comparten el mismo N° de folio van juntos en la misma página.
+  const paginas=[];
+  o.alumnos.forEach(al=>{
+    const p=paginas.find(x=>x.folio===al.folio&&x.al.length<2);
+    if(p) p.al.push(al); else paginas.push({folio:al.folio,al:[al]});
+  });
+  paginas.forEach(p=>{
+    doc.addPage();
+    califBloque(doc,o,p.al[0],10,9,p.folio);
+    califBloque(doc,o,p.al[1]||null,10,9+alto+gap,null);
+  });
+  return doc;
+}
+
+// ---------- Pantalla del preceptor ----------
+let CALIF={tk:0,cid:null,sd:null,materias:[],alumnos:[]};
+let CALIF_CAT=null;
+function califEsc(t){ return String(t==null?'':t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function califCargarJsPDF(){
+  if(window.jspdf&&window.jspdf.jsPDF) return Promise.resolve(window.jspdf.jsPDF);
+  return new Promise((ok,fallo)=>{
+    const s=document.createElement('script');
+    s.src='https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+    s.onload=()=>(window.jspdf&&window.jspdf.jsPDF)?ok(window.jspdf.jsPDF):fallo(new Error('No se pudo iniciar el generador de PDF.'));
+    s.onerror=()=>fallo(new Error('No se pudo cargar el generador de PDF. Revisá tu conexión y probá de nuevo.'));
+    document.head.appendChild(s);
+  });
+}
+async function califCatalogo(){
+  if(CALIF_CAT) return CALIF_CAT;
+  try{ CALIF_CAT=(materiasCache&&materiasCache.length)?materiasCache:await api('getMaterias',{}); }
+  catch(e){ CALIF_CAT=[]; }
+  return CALIF_CAT;
+}
+
+async function setupCalificador(){
+  const sel=document.getElementById('calif-curso-sel');
+  const cursos=cursosVisibles().filter(c=>CALIF_CURSOS.includes(c.id));
+  sel.innerHTML=cursos.map(c=>`<option value="${c.id}">${califEsc(c.nombre)} (${califEsc(c.preceptor)})</option>`).join('');
+  document.getElementById('calif-vacio').style.display=cursos.length?'none':'';
+  document.getElementById('calif-main').style.display=cursos.length?'':'none';
+  if(cursos.length) await cargarCalificador();
+}
+
+async function cargarCalificador(){
+  const cid=document.getElementById('calif-curso-sel').value;
+  const box=document.getElementById('calif-resumen');
+  const btn=document.getElementById('calif-btn');
+  const tk=++CALIF.tk;
+  btn.disabled=true;
+  box.innerHTML='<div class="loading"><div class="spinner"></div>Leyendo las notas del curso…</div>';
+  try{
+    const [sd,cat]=await Promise.all([api('getRiteCurso',{ciclo:cicloActual,cursoId:cid}),califCatalogo()]);
+    if(tk!==CALIF.tk) return;                       // el usuario cambió de curso mientras cargaba
+    const curso=CURSOS.find(c=>c.id===cid);
+    const anio=parseInt(curso.nombre)||1;
+    const alumnos=alumnosDeCurso(cid).slice().sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
+    const materias=califMaterias(sd,anio,cat);
+    CALIF={tk,cid,sd,materias,alumnos};
+    const q1=materias.filter(m=>m.cuatri===1), q2=materias.filter(m=>m.cuatri===2);
+    const lista=(arr)=>arr.length?arr.map(m=>`<div class="pa-mat">· ${califEsc(m.materia)}</div>`).join(''):'<div class="pa-mat" style="color:var(--texto2)">Todavía no hay materias cargadas.</div>';
+    let avisos='';
+    if(!alumnos.length) avisos+='<div class="info-box"><span>⚠ No hay alumnos/as activos en este curso.</span></div>';
+    else if(!materias.length) avisos+='<div class="info-box"><span>⚠ Este curso todavía no tiene materias cargadas: el calificador saldría en blanco.</span></div>';
+    else if(!q2.length) avisos+='<div class="info-box"><span>ℹ El 2° cuatrimestre todavía no tiene materias cargadas: saldrán solo las del 1°.</span></div>';
+    box.innerHTML=`${avisos}
+      <div class="ok-box"><b>${alumnos.length}</b> alumnos/as · <b>${q1.length}</b> materias de 1° cuatrimestre · <b>${q2.length}</b> de 2° cuatrimestre</div>
+      <div class="field-row">
+        <div><div class="section-label">1° Cuatrimestre</div>${lista(q1)}</div>
+        <div><div class="section-label">2° Cuatrimestre</div>${lista(q2)}</div>
+      </div>`;
+    document.getElementById('calif-alumno-sel').innerHTML=
+      `<option value="">Todo el curso (${alumnos.length} folios)</option>`+
+      alumnos.map(a=>`<option value="${califEsc(a.id)}">${califEsc(a.nombre)}</option>`).join('');
+    document.getElementById('calif-folios').value=Math.ceil(alumnos.length/2)||1;
+    btn.disabled=!alumnos.length;
+  }catch(e){
+    if(tk!==CALIF.tk) return;
+    box.innerHTML=`<div class="info-box"><span>⚠ No se pudieron leer las notas: ${califEsc(e.message)}</span></div>`;
+  }
+}
+
+async function generarCalificadorPDF(){
+  const btn=document.getElementById('calif-btn');
+  if(!CALIF.cid||!CALIF.alumnos.length) return;
+  const txtBtn=btn.innerHTML;
+  btn.disabled=true; btn.textContent='Generando PDF…';
+  try{
+    const JsPDF=await califCargarJsPDF();
+    const curso=CURSOS.find(c=>c.id===CALIF.cid);
+    const notas=califNotas(CALIF.sd,CALIF.materias);
+    const todos=CALIF.alumnos.map((a,i)=>({id:a.id,nombre:a.nombre,dni:a.dni,folio:Math.floor(i/2)+1,notas:notas(a.id)}));
+    const unoId=document.getElementById('calif-alumno-sel').value;
+    const alumnos=unoId?todos.filter(a=>a.id===unoId):todos;
+    const folios=parseInt(document.getElementById('calif-folios').value)||Math.ceil(todos.length/2);
+    const doc=califGenerarPDF(JsPDF,{
+      anio:parseInt(curso.nombre)||1,
+      division:curso.nombre.replace(/^\d+\s*°?\s*/,''),
+      turno:CALIF_TURNO, ciclo:cicloActual, cursoNombre:curso.nombre,
+      folios, materias:CALIF.materias, alumnos
+    });
+    let nombre=`Calificador_${curso.nombre.replace('°','')}_${cicloActual}`;
+    if(unoId&&alumnos[0]) nombre+='_'+alumnos[0].nombre.normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-zA-Z0-9 ]/g,'').trim().replace(/\s+/g,'_');
+    doc.save(nombre+'.pdf');
+    toast('Calificador generado ✓');
+  }catch(e){
+    toast(e.message||'No se pudo generar el PDF','err',5000);
+  }finally{
+    btn.innerHTML=txtBtn; btn.disabled=!CALIF.alumnos.length;
+  }
+}
+
+// ===== CALIFICADOR_END =====
 
 // =====================================================================
 // INFORME POR CURSO
