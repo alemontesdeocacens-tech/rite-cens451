@@ -3349,6 +3349,8 @@ function imprimirRite(){
 
 // Cursos habilitados (B y E de Denise y Flavia, y anexo Canadá). Para sumar otro curso, agregá su id acá.
 const CALIF_CURSOS = ['C001','C002','C003','C004','C005','C006','C016','C017','C018','C019','C020'];
+// Preceptores que ven el calificador de TODOS los cursos (nombre tal como figura en CURSOS[].preceptor).
+const CALIF_VE_TODOS = ['Denise y Flavia'];
 const CALIF_TURNO  = 'Noche';
 const CALIF_APRUEBA = 7;           // nota mínima de aprobación (la misma que usa el resto de la app)
 
@@ -3608,7 +3610,9 @@ async function califCatalogo(){
 
 async function setupCalificador(){
   const sel=document.getElementById('calif-curso-sel');
-  const cursos=cursosVisibles().filter(c=>CALIF_CURSOS.includes(c.id));
+  // Quienes figuran en CALIF_VE_TODOS ven todos los cursos del CENS; el resto, solo los suyos que estén en CALIF_CURSOS.
+  const veTodos=sesion&&sesion.rol==='preceptor'&&CALIF_VE_TODOS.some(n=>asistNorm(n)===asistNorm(sesion.nombre));
+  const cursos=veTodos?CURSOS:cursosVisibles().filter(c=>CALIF_CURSOS.includes(c.id));
   sel.innerHTML=cursos.map(c=>`<option value="${c.id}">${califEsc(c.nombre)} (${califEsc(c.preceptor)})</option>`).join('');
   document.getElementById('calif-vacio').style.display=cursos.length?'none':'';
   document.getElementById('calif-main').style.display=cursos.length?'':'none';
