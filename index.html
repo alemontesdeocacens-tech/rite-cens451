@@ -896,7 +896,7 @@ tr:hover td{background:#fafaf8}
         <div class="field"><label>Folios útiles (carátula)</label><input type="number" id="calif-folios" min="1" max="999"></div>
       </div>
       <div id="calif-resumen"></div>
-      <div class="info-box" style="margin-top:10px"><span>ℹ Cada folio lleva dos alumnos/as, en orden alfabético, con las materias del 1° cuatrimestre primero y las del 2° después. Si un cuatrimestre no tiene materias cargadas, se completa con el plan de estudios de la orientación. La calificación final es la nota del módulo si es 7 o más; si no, la primera mesa aprobada. La columna «Fecha» queda en blanco para completarla a mano.</span></div>
+      <div class="info-box" style="margin-top:10px"><span>ℹ Cada folio lleva dos alumnos/as, en orden alfabético, con las materias del 1° cuatrimestre primero y las del 2° después. Si un cuatrimestre no tiene materias cargadas, se completa con el plan de estudios de la orientación; cada materia se puede tildar o destildar. La calificación final es la nota del módulo si es 7 o más; si no, la primera mesa aprobada. La columna «Fecha» queda en blanco para completarla a mano.</span></div>
       <button class="btn btn-primary" id="calif-btn" onclick="generarCalificadorPDF()">📘 Descargar calificador (PDF)</button>
     </div>
   </div>
@@ -3419,24 +3419,31 @@ function califDetectarModalidad(sd, anio, catalogo, division){
   return (clave&&mods.find(m=>m.indexOf(clave)>=0))||'';
 }
 
-// Devuelve [{materia,cuatri,plan}] ordenadas: primero todo el 1° cuatrimestre y después el 2°,
-// y dentro de cada uno en el orden del diseño curricular. Si un cuatrimestre no tiene nada
-// cargado, se completa con las materias del diseño curricular (plan:true) de esa orientación.
-function califMaterias(sd, anio, catalogo, modalidad){
+// Todas las materias que pueden ir en el calificador: las cargadas en el curso más las del diseño
+// curricular de la orientación, ordenadas (1° cuatrimestre primero, luego el 2°; dentro de cada uno,
+// en el orden del plan). Cada una trae on (si va en el calificador) y plan (true = sin cargar).
+// Por defecto van las cargadas, y las del plan solo en un cuatrimestre que no tenga nada cargado.
+// sel = {'materia__cuatri':true/false}: lo que la persona tildó o destildó a mano (pisa el defecto).
+function califCandidatas(sd, anio, catalogo, modalidad, sel){
+  sel=sel||{};
   const plan=califPlan(catalogo);
   const orden={};
   plan.forEach(m=>{ const k=m.anio+'|'+m.cuatri+'|'+m.nombre; if(!(k in orden)) orden[k]=m.i; });
-  const lista=califCargadas(sd,anio,catalogo).map(m=>({materia:m.materia,cuatri:m.cuatri,plan:false}));
-  [1,2].forEach(q=>{
-    if(lista.some(m=>m.cuatri===q)||!modalidad) return;
-    const vistas=new Set();
-    plan.filter(p=>p.modalidad===modalidad&&p.anio===anio&&p.cuatri===q).forEach(p=>{
-      if(vistas.has(p.nombre)) return; vistas.add(p.nombre);
-      lista.push({materia:p.nombre,cuatri:q,plan:true});
+  const lista=califCargadas(sd,anio,catalogo).map(m=>({materia:m.materia,cuatri:m.cuatri,plan:false,defecto:true}));
+  if(modalidad){
+    const vistas=new Set(lista.map(m=>m.cuatri+'|'+m.materia));
+    plan.filter(p=>p.modalidad===modalidad&&p.anio===anio&&(p.cuatri===1||p.cuatri===2)).forEach(p=>{
+      const k=p.cuatri+'|'+p.nombre; if(vistas.has(k)) return; vistas.add(k);
+      lista.push({materia:p.nombre,cuatri:p.cuatri,plan:true,defecto:!lista.some(m=>m.cuatri===p.cuatri&&!m.plan)});
     });
-  });
+  }
+  lista.forEach(m=>{ const k=m.materia+'__'+m.cuatri; m.key=k; m.on=(k in sel)?!!sel[k]:m.defecto; });
   const pos=m=>{ const k=anio+'|'+m.cuatri+'|'+m.materia; return k in orden?orden[k]:99999; };
   return lista.sort((x,y)=>x.cuatri-y.cuatri || pos(x)-pos(y) || x.materia.localeCompare(y.materia,'es'));
+}
+// Las que efectivamente van en el calificador.
+function califMaterias(sd, anio, catalogo, modalidad, sel){
+  return califCandidatas(sd,anio,catalogo,modalidad,sel).filter(m=>m.on);
 }
 
 // Notas de un alumno para cada materia. Calificación final = nota del cuatrimestre si es
@@ -3667,7 +3674,8 @@ async function cargarCalificador(){
     const anio=parseInt(curso.nombre)||1;
     const alumnos=alumnosDeCurso(cid).slice().sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
     const modalidad=califDetectarModalidad(sd,anio,cat,curso.nombre.replace(/^\d+\s*°?\s*/,''));
-    CALIF={tk,cid,sd,cat,anio,alumnos,modalidad,materias:[]};
+    CALIF={tk,cid,sd,cat,anio,alumnos,modalidad,materias:[],sel:null};
+    CALIF.sel=califSelLeer();
     document.getElementById('calif-modalidad-sel').innerHTML=
       '<option value="">Sin completar (solo lo cargado)</option>'+
       califModalidades(cat).map(m=>`<option value="${califEsc(m)}"${m===modalidad?' selected':''}>${califEsc(m)}</option>`).join('');
@@ -3682,24 +3690,43 @@ async function cargarCalificador(){
   }
 }
 
-// Arma la lista de materias (cargadas + las del plan que falten) y la muestra.
+// Lo tildado a mano se recuerda por curso y ciclo en este dispositivo.
+function califSelClave(){ return 'calif_sel_'+cicloActual+'_'+CALIF.cid; }
+function califSelLeer(){ try{ return JSON.parse(localStorage.getItem(califSelClave())||'{}')||{}; }catch(e){ return {}; } }
+function califSelGuardar(){ try{ localStorage.setItem(califSelClave(),JSON.stringify(CALIF.sel||{})); }catch(e){} }
+function califToggle(el){
+  CALIF.sel=CALIF.sel||{};
+  CALIF.sel[el.dataset.k]=el.checked;
+  califSelGuardar();
+  califRecalcular();
+}
+function califRestablecer(){
+  CALIF.sel={};
+  try{ localStorage.removeItem(califSelClave()); }catch(e){}
+  califRecalcular();
+}
+
+// Arma la lista de materias candidatas (cargadas + las del plan), con casilla para cada una.
 function califRecalcular(){
   const box=document.getElementById('calif-resumen');
   const modalidad=document.getElementById('calif-modalidad-sel').value;
   const alumnos=CALIF.alumnos;
-  const materias=califMaterias(CALIF.sd,CALIF.anio,CALIF.cat,modalidad);
-  CALIF.materias=materias;
-  const q1=materias.filter(m=>m.cuatri===1), q2=materias.filter(m=>m.cuatri===2);
-  const lista=(arr)=>arr.length?arr.map(m=>`<div class="pa-mat">· ${califEsc(m.materia)}${m.plan?' <span style="color:var(--texto2);font-size:.8em">(sin cargar)</span>':''}</div>`).join(''):'<div class="pa-mat" style="color:var(--texto2)">Sin materias.</div>';
+  if(!CALIF.sel) CALIF.sel=califSelLeer();
+  const cand=califCandidatas(CALIF.sd,CALIF.anio,CALIF.cat,modalidad,CALIF.sel);
+  CALIF.materias=cand.filter(m=>m.on);
+  const q1=CALIF.materias.filter(m=>m.cuatri===1), q2=CALIF.materias.filter(m=>m.cuatri===2);
+  const fila=m=>`<label class="pa-mat" style="display:flex;gap:6px;align-items:flex-start;cursor:pointer"><input type="checkbox" data-k="${califEsc(m.key)}" ${m.on?'checked':''} onchange="califToggle(this)" style="margin-top:3px;flex:none"><span>${califEsc(m.materia)}${m.plan?' <span style="color:var(--texto2);font-size:.8em">(sin cargar)</span>':''}</span></label>`;
+  const lista=q=>{ const a=cand.filter(m=>m.cuatri===q); return a.length?a.map(fila).join(''):'<div class="pa-mat" style="color:var(--texto2)">Sin materias.</div>'; };
+  const hayCambios=Object.keys(CALIF.sel||{}).length>0;
   let avisos='';
   if(!alumnos.length) avisos+='<div class="info-box"><span>⚠ No hay alumnos/as activos en este curso.</span></div>';
-  else if(!materias.length) avisos+='<div class="info-box"><span>⚠ Este curso no tiene materias cargadas. Elegí la orientación para completar con las materias del plan, o el calificador saldrá en blanco.</span></div>';
-  else if(materias.some(m=>m.plan)) avisos+='<div class="info-box"><span>ℹ Los cuatrimestres sin materias cargadas se completaron con el plan de estudios de la orientación elegida.</span></div>';
+  else if(!CALIF.materias.length) avisos+='<div class="info-box"><span>⚠ No hay materias tildadas: el calificador saldría en blanco. Tildá las que correspondan o elegí la orientación para ver las del plan.</span></div>';
   box.innerHTML=`${avisos}
-    <div class="ok-box"><b>${alumnos.length}</b> alumnos/as · <b>${q1.length}</b> materias de 1° cuatrimestre · <b>${q2.length}</b> de 2° cuatrimestre</div>
+    <div class="ok-box"><b>${alumnos.length}</b> alumnos/as · <b>${q1.length}</b> materias en el 1° cuatrimestre · <b>${q2.length}</b> en el 2°</div>
+    <div class="info-box" style="margin-bottom:8px"><span>☑ Tildá las materias que van en el calificador (por ejemplo, destildá las que hoy no se dictan). Se recuerda por curso en este dispositivo.${hayCambios?' <a href="#" onclick="califRestablecer();return false">Restablecer</a>':''}</span></div>
     <div class="field-row">
-      <div><div class="section-label">1° Cuatrimestre</div>${lista(q1)}</div>
-      <div><div class="section-label">2° Cuatrimestre</div>${lista(q2)}</div>
+      <div><div class="section-label">1° Cuatrimestre</div>${lista(1)}</div>
+      <div><div class="section-label">2° Cuatrimestre</div>${lista(2)}</div>
     </div>`;
   document.getElementById('calif-btn').disabled=!alumnos.length;
 }
